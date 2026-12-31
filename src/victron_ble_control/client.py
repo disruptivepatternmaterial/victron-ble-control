@@ -1,0 +1,432 @@
+"""One GATT session with a Victron Smart device (see protocol.py)."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from collections.abc import Callable, Iterable
+from typing import Any
+
+from bleak import BleakClient
+from bleak.backends.characteristic import BleakGATTCharacteristic
+from bleak.backends.device import BLEDevice
+from bleak.exc import BleakError
+from bleak_retry_connector import BleakClientWithServiceCache, establish_connection
+
+from . import protocol as p
+
+_LOGGER = logging.getLogger(__name__)
+
+CONNECT_ATTEMPTS = 3
+PAIR_TIMEOUT = 15.0
+START_TIMEOUT = 15.0
+REPLY_TIMEOUT = 8.0
+CREDIT_TIMEOUT = 3.0
+
+
+PATH_PENALTY = 4
+
+
+class VictronSmartError(Exception):
+    """The device could not be reached or did not answer."""
+
+
+class VictronNotPaired(VictronSmartError):
+    """The device refused the connection because this path is not paired."""
+
+
+def _penalize_path(scanner: Any, address: str) -> None:
+    """Make Home Assistant prefer another scanner on the next connect.
+
+    The charger only talks over a path that holds its bond. Home Assistant picks
+    the scanner by RSSI and only counts failures that happen while connecting,
+    so a path that connects but is refused (insufficient authentication) would
+    be chosen again forever.
+    """
+    failures = getattr(scanner, "_connect_failures", None)
+    if isinstance(failures, dict):
+        # the scorer scales the penalty by the RSSI gap, so one count is too small to flip close paths
+        failures[address] = failures.get(address, 0) + PATH_PENALTY
+        _LOGGER.debug(
+            "%s penalized path %s, failures now %s", address, scanner, failures[address]
+        )
+
+
+class Session:
+    """A connected VE.Smart session; use ``async with Session.connect(...)``."""
+
+    def __init__(
+        self, client: BleakClient, trace: Callable[[str], None] | None = None
+    ) -> None:
+        self._client = client
+        self._trace = trace
+        self._t0 = time.monotonic()
+        self.info: p.ControlInfo | None = None
+        self.messages: list[list[Any]] = []
+        self.control_events: list[bytes] = []
+        # newest value per (instance, vreg), including values pushed after subscribe
+        self.latest: dict[int, dict[int, bytes]] = {}
+        self._chars: dict[int, BleakGATTCharacteristic] = {}
+        self._rx = bytearray()
+        self._rx_since_grant = 0
+        self._credits = 0
+        self._credit_event = asyncio.Event()
+        self._message_event = asyncio.Event()
+        self._tasks: set[asyncio.Task] = set()
+
+    # -- connection -------------------------------------------------------
+
+    @classmethod
+    async def open(
+        cls,
+        ble_device: BLEDevice,
+        *,
+        name: str,
+        pair: bool = False,
+        trace: Callable[[str], None] | None = None,
+        ble_device_callback: Callable[[], BLEDevice] | None = None,
+        client_class: type[BleakClient] = BleakClientWithServiceCache,
+    ) -> Session:
+        try:
+            client = await establish_connection(
+                client_class,
+                ble_device,
+                name,
+                max_attempts=CONNECT_ATTEMPTS,
+                ble_device_callback=ble_device_callback,
+            )
+        except (BleakError, TimeoutError) as err:
+            raise VictronSmartError(f"could not connect to {name}: {err}") from err
+        scanner = getattr(client, "_connected_scanner", None) or getattr(
+            getattr(client, "_backend", None), "_connected_scanner", None
+        )
+        _LOGGER.debug("%s connected via scanner %s", client.address, scanner)
+        session = cls(client, trace)
+        try:
+            if pair:
+                session._log("pairing")
+                try:
+                    async with asyncio.timeout(PAIR_TIMEOUT):
+                        await client.pair()
+                    session._log("paired")
+                except TimeoutError as err:
+                    raise VictronNotPaired("the charger is not paired") from err
+                except BleakError as err:
+                    raise VictronNotPaired(
+                        f"the charger refused to pair: {err}"
+                    ) from err
+                except NotImplementedError as err:
+                    session._log(f"pair failed: {err!r}")
+            try:
+                async with asyncio.timeout(START_TIMEOUT):
+                    await session._start()
+            except TimeoutError as err:
+                raise VictronNotPaired(
+                    "the charger did not answer; it may not be paired"
+                ) from err
+            except BleakError as err:
+                # a charger that refuses to pair hangs up, so nothing after that works
+                raise VictronNotPaired(f"the charger hung up: {err}") from err
+        except BaseException:
+            _penalize_path(scanner, client.address)
+            await session.close()
+            raise
+        return session
+
+    async def close(self) -> None:
+        for task in self._tasks:
+            task.cancel()
+        try:
+            await self._client.disconnect()
+        except (BleakError, TimeoutError) as err:
+            _LOGGER.debug("disconnect failed: %r", err)
+
+    async def __aenter__(self) -> Session:
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        await self.close()
+
+    def _log(self, text: str) -> None:
+        line = f"{time.monotonic() - self._t0:6.3f} {text}"
+        _LOGGER.debug("%s %s", self._client.address, line)
+        if self._trace is not None:
+            self._trace(line)
+
+    def describe_services(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "uuid": s.uuid,
+                "characteristics": [
+                    {
+                        "uuid": c.uuid,
+                        "handle": c.handle,
+                        "properties": list(c.properties),
+                    }
+                    for c in s.characteristics
+                ],
+            }
+            for s in self._client.services
+        ]
+
+    async def _start(self) -> None:
+        services = {s.uuid.lower(): s for s in self._client.services}
+        service_uuid = next((u for u in p.SERVICE_UUIDS if u in services), None)
+        if service_uuid is None:
+            raise VictronSmartError(
+                "the device has no VE.Smart service; is it a Victron Smart product?"
+            )
+        service = services[service_uuid]
+        for offset in (p.CONTROL, p.LAST_DATA, p.DATA):
+            char = service.get_characteristic(p.char_uuid(service_uuid, offset))
+            if char is None:
+                raise VictronSmartError(f"characteristic +{offset} missing")
+            self._chars[offset] = char
+        try:
+            await self._client.start_notify(self._chars[p.CONTROL], self._on_control)
+            await self._client.start_notify(
+                self._chars[p.LAST_DATA], self._on_last_data
+            )
+            await self._client.start_notify(self._chars[p.DATA], self._on_data)
+            raw = bytes(await self._client.read_gatt_char(self._chars[p.CONTROL]))
+        except BleakError as err:
+            raise VictronNotPaired(f"the charger refused access: {err}") from err
+        self._log(f"control read {raw.hex()}")
+        self.info = p.ControlInfo.parse(raw)
+        self._credits = self.info.max_free_chunks
+        self._log(f"control {self.info}")
+        await self._write(p.CONTROL, p.CTRL_HELLO)
+        await self._write(p.CONTROL, bytes([p.CTRL_GRANT, p.INITIAL_GRANT]))
+
+    # -- transport --------------------------------------------------------
+
+    async def _write(self, offset: int, payload: bytes) -> None:
+        char = self._chars[offset]
+        response = "write-without-response" not in char.properties
+        self._log(f">> {('', 'ctrl', 'last', 'data')[offset]} {payload.hex()}")
+        try:
+            await self._client.write_gatt_char(char, payload, response=response)
+        except (BleakError, TimeoutError) as err:
+            raise VictronSmartError(f"write failed: {err!r}") from err
+
+    async def send(self, payload: bytes) -> None:
+        """Send one chunk (one or more encoded messages)."""
+        assert self.info is not None
+        if len(payload) > max(self.info.chunk_size, 1):
+            raise ValueError(
+                f"chunk of {len(payload)} bytes exceeds {self.info.chunk_size}"
+            )
+        if self._credits <= 0:
+            self._credit_event.clear()
+            try:
+                async with asyncio.timeout(CREDIT_TIMEOUT):
+                    await self._credit_event.wait()
+            except TimeoutError:
+                self._log("no send credit from device; sending anyway")
+        self._credits -= 1
+        for offset, piece in p.split_message(payload, self.info.max_att_length):
+            await self._write(offset, piece)
+
+    def _on_control(self, _char: BleakGATTCharacteristic, data: bytearray) -> None:
+        raw = bytes(data)
+        self._log(f"<< ctrl {raw.hex()}")
+        self.control_events.append(raw)
+        if raw[:1] == bytes([p.CTRL_GRANT]) and len(raw) >= 2:
+            self._credits += raw[1]
+            if self.info is not None:
+                self._credits = min(
+                    self._credits, max(self.info.max_free_chunks, raw[1])
+                )
+            self._credit_event.set()
+        elif raw[:1] == bytes([p.CTRL_ERROR]):
+            _LOGGER.debug("%s control error %s", self._client.address, raw.hex())
+
+    def _on_data(self, _char: BleakGATTCharacteristic, data: bytearray) -> None:
+        self._log(f"<< data {bytes(data).hex()}")
+        self._rx.extend(data)
+
+    def _on_last_data(self, _char: BleakGATTCharacteristic, data: bytearray) -> None:
+        self._rx.extend(data)
+        chunk = bytes(self._rx)
+        self._rx.clear()
+        self._log(f"<< chunk {chunk.hex()}")
+        self._rx_since_grant += 1
+        if self._rx_since_grant >= p.REGRANT_AFTER:
+            grant = self._rx_since_grant
+            self._rx_since_grant = 0
+            task = asyncio.get_running_loop().create_task(
+                self._write(p.CONTROL, bytes([p.CTRL_GRANT, grant]))
+            )
+            self._tasks.add(task)
+            task.add_done_callback(self._tasks.discard)
+        try:
+            msgs = p.split_messages(p.cbor_decode_seq(chunk))
+        except p.CborError as err:
+            self._log(f"undecodable chunk: {err}")
+            return
+        for msg in msgs:
+            self._log(f"   msg {msg!r}")
+            if msg[0] == p.OP_VALUE and len(msg) >= 4 and isinstance(msg[3], bytes):
+                self.latest.setdefault(msg[1], {})[msg[2]] = msg[3]
+        self.messages.extend(msgs)
+        self._message_event.set()
+
+    async def wait_for(
+        self, done: Callable[[list[list[Any]]], bool], timeout: float = REPLY_TIMEOUT
+    ) -> bool:
+        """Wait until ``done(messages)`` is true; False on timeout."""
+        try:
+            async with asyncio.timeout(timeout):
+                while not done(self.messages):
+                    self._message_event.clear()
+                    await self._message_event.wait()
+        except TimeoutError:
+            return False
+        return True
+
+    # -- requests ---------------------------------------------------------
+
+    async def get_devices(self) -> list[tuple[int, int]]:
+        start = len(self.messages)
+        await self.send(p.get_devices())
+
+        def done(msgs: list[list[Any]]) -> bool:
+            return any(m[0] == p.OP_DEVICE_LIST for m in msgs[start:])
+
+        await self.wait_for(done, timeout=4)
+        for msg in self.messages[start:]:
+            if msg[0] == p.OP_DEVICE_LIST and len(msg) > 1 and isinstance(msg[1], list):
+                flat = msg[1]
+                return list(zip(flat[0::2], flat[1::2], strict=False))
+        return []
+
+    async def find_charger(
+        self, devices: list[tuple[int, int]], probe_vregs: list[int]
+    ) -> int | None:
+        """Return the instance that answers charger registers.
+
+        A SmartSolar lists its Bluetooth module (0), the module's UART bridge
+        (1) and the charger itself (3, type 1); try type-1 entries first.
+        Leaves the returned instance subscribed.
+        """
+        order = [i for i, t in devices if t == 1] + [i for i, t in devices if t != 1]
+        for instance in order or [0]:
+            # the device ignores GetValues for an instance until it is subscribed
+            await self.subscribe(instance)
+            values, _errors = await self.get_values(instance, probe_vregs, timeout=10)
+            if values:
+                return instance
+        return None
+
+    async def set_value(
+        self, instance: int, vreg: int, raw: bytes, timeout: float = REPLY_TIMEOUT
+    ) -> bytes:
+        """Write a register; return the value the charger echoes back.
+
+        The charger answers a write with a Value message carrying the
+        register's new contents (verified on SmartSolar 250/100 and 150/45),
+        or a ValueResponse with an error code if it refuses. It also pushes
+        values by itself after a subscribe, so an older value of the register
+        can arrive first: only the written value, or silence after another
+        one, settles it.
+        """
+        start = len(self.messages)
+        await self.send(p.set_value(instance, vreg, raw))
+
+        def replies(msgs: list[list[Any]], op: int) -> list[Any]:
+            return [
+                m[3]
+                for m in msgs[start:]
+                if m[0] == op and len(m) >= 4 and m[1] == instance and m[2] == vreg
+            ]
+
+        await self.wait_for(
+            lambda msgs: (
+                raw in replies(msgs, p.OP_VALUE)
+                or bool(replies(msgs, p.OP_VALUE_RESPONSE))
+            ),
+            timeout,
+        )
+        values = replies(self.messages, p.OP_VALUE)
+        if raw in values:
+            return raw
+        if refused := replies(self.messages, p.OP_VALUE_RESPONSE):
+            raise VictronSmartError(f"charger refused 0x{vreg:04X} (code {refused[0]})")
+        if not values:
+            raise VictronSmartError(f"no answer to the write of 0x{vreg:04X}")
+        return bytes(values[-1])
+
+    async def keep_alive(self) -> None:
+        await self.send(p.keep_alive())
+
+    async def subscribe(self, instance: int) -> None:
+        await self.send(p.subscribe(instance))
+
+    async def get_values(
+        self,
+        instance: int,
+        vregs: Iterable[int],
+        timeout: float = REPLY_TIMEOUT,
+        batch: int | None = None,
+    ) -> tuple[dict[int, bytes], dict[int, Any]]:
+        """Read registers; returns (values, errors) keyed by vreg.
+
+        With `batch`, ask for that many at a time and wait for the answers in
+        between: slower, but a link that drops has then delivered something.
+
+        Registers without an answer get the error "timeout", or "silent" when
+        the charger did answer others asked for in the same request.
+        """
+        assert self.info is not None
+        wanted = list(dict.fromkeys(vregs))
+        start = len(self.messages)
+        # opcode + instance + array head take at most 6 bytes, a vreg 3
+        per_chunk = max(1, (max(self.info.chunk_size, 12) - 6) // 3)
+        if batch is not None:
+            per_chunk = min(per_chunk, batch)
+
+        def answered(msgs: list[list[Any]]) -> set[int]:
+            return {
+                m[2]
+                for m in msgs[start:]
+                if m[0] in (p.OP_VALUE, p.OP_VALUE_RESPONSE)
+                and len(m) >= 4
+                and m[1] == instance
+            }
+
+        lost: VictronSmartError | None = None
+        silent: set[int] = set()
+        try:
+            for i in range(0, len(wanted), per_chunk):
+                part = wanted[i : i + per_chunk]
+                await self.send(p.get_values(instance, part))
+                if batch is not None and not await self.wait_for(
+                    lambda msgs, part=part: answered(msgs) >= set(part), timeout
+                ):
+                    missing = set(part) - answered(self.messages)
+                    if missing == set(part):
+                        raise VictronSmartError("the charger stopped answering")
+                    silent |= missing  # the link works: go on with the rest
+        except VictronSmartError as err:
+            lost = err  # a weak link: use what was answered before it dropped
+
+        if lost is None:
+            await self.wait_for(
+                lambda msgs: answered(msgs) >= set(wanted) - silent, timeout
+            )
+        values: dict[int, bytes] = {}
+        errors: dict[int, Any] = {}
+        for msg in self.messages[start:]:
+            if len(msg) < 4 or msg[1] != instance:
+                continue
+            if msg[0] == p.OP_VALUE and isinstance(msg[3], bytes):
+                values[msg[2]] = msg[3]
+            elif msg[0] == p.OP_VALUE_RESPONSE:
+                errors[msg[2]] = msg[3]
+        if lost is not None and not values:
+            raise lost
+        for vreg in wanted:
+            if vreg not in values and vreg not in errors:
+                errors[vreg] = "silent" if vreg in silent else "timeout"
+        return values, errors
